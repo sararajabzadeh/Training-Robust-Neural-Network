@@ -37,9 +37,56 @@ Train/test the basic model and store the weights to a different file:
     $ ./model.py --model-file models/mymodel.pth
     ...
 
+# Adversarial Training
+
+The project now includes adversarial training capabilities to improve model robustness against adversarial attacks. The implementation supports two attack methods: FGSM (Fast Gradient Sign Method) and PGD (Projected Gradient Descent).
+
+## Training with Adversarial Examples
+
+Enable adversarial training with the `--adv-train` flag:
+
+    $ ./model.py --adv-train --force-train
+
+Train with FGSM attack method:
+
+    $ ./model.py --adv-train --attack-method fgsm --epsilon 0.03 --force-train
+
+Train with PGD attack method (default):
+
+    $ ./model.py --adv-train --attack-method pgd --epsilon 0.03 --alpha 0.008 --num-iter 7 --force-train
+
+Available adversarial training options:
+
+- `--adv-train`: Enable adversarial training
+- `--attack-method {fgsm,pgd}`: Choose attack method (default: pgd)
+- `--epsilon <float>`: Perturbation magnitude (default: 0.03)
+- `--alpha <float>`: Step size for PGD (default: 0.008)
+- `--num-iter <int>`: Number of iterations for PGD (default: 7)
+
+Example - Train for 50 epochs with PGD adversarial training:
+
+    $ ./model.py --adv-train --attack-method pgd --epsilon 0.03 --num-epochs 50 --model-file models/pgd_model_50epoch.pth --force-train
+
+## Attack Implementation
+
+The adversarial attacks are implemented in `attacks.py` and include:
+
+- **FGSM Attack**: Single-step attack using the sign of the gradient
+- **PGD Attack**: Iterative attack with random initialization and projection
+
+Both attacks can be imported and used independently for testing purposes.
+
+# Testing
+
 Load the module project and test it as close as it will be tested on the testing plateform:
 
     $ ./test_project.py
+
+Test with custom epsilon and iteration parameters:
+
+    $ ./test_project.py --epsilon 0.1 --num-iter 7
+
+The test script evaluates both natural accuracy and adversarial robustness using PGD attacks.
 
 Even safer: do it from a different directory:
 

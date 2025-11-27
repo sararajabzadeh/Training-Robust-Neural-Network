@@ -10,7 +10,8 @@ import torch.optim as optim
 import torch.utils.data
 import torchvision.transforms as transforms
 
-
+# Import the attacks from the new file
+import attacks
 
 use_cuda = torch.cuda.is_available()
 device = torch.device("cuda" if use_cuda else "cpu")
@@ -64,10 +65,15 @@ class Net(nn.Module):
         self.load(os.path.join(project_dir, Net.model_file))
 
 
-
-def train_model(net, train_loader, pth_filename, num_epochs):
-    '''Basic training function (from pytorch doc.)'''
+def train_model(net, train_loader, pth_filename, num_epochs, adversarial=False, attack_params=None):
+    '''
+    Basic training function (from pytorch doc.)
+    Updated to support Adversarial Training.
+    '''
     print("Starting training")
+    if adversarial:
+        print(f"Adversarial Training Enabled. Method: {attack_params['method']}, Epsilon: {attack_params['epsilon']}")
+
     criterion = nn.NLLLoss()
     optimizer = optim.SGD(net.parameters(), lr=0.001, momentum=0.9)
 
@@ -77,6 +83,33 @@ def train_model(net, train_loader, pth_filename, num_epochs):
         for i, data in enumerate(train_loader, 0):
             # get the inputs; data is a list of [inputs, labels]
             inputs, labels = data[0].to(device), data[1].to(device)
+
+            # Adversarial Training Logic
+            if adversarial:
+                # We want to maximize loss, so we use the current network state
+                # to generate the attack, then train on that attack.
+                net.eval() # Switch to eval for generating attack to avoid BatchNorm statistics updates
+                
+                if attack_params['method'] == 'pgd':
+                    adv_inputs = attacks.pgd_attack(
+                        net, inputs, labels, 
+                        epsilon=attack_params['epsilon'], 
+                        alpha=attack_params['alpha'], 
+                        num_iter=attack_params['num_iter'],
+                        criterion=criterion
+                    )
+                elif attack_params['method'] == 'fgsm':
+                    adv_inputs = attacks.fgsm_attack(
+                        net, inputs, labels, 
+                        epsilon=attack_params['epsilon'], 
+                        criterion=criterion
+                    )
+                else:
+                    raise ValueError("Unknown attack method")
+                
+                net.train() # Switch back to train mode
+                inputs = adv_inputs # Replace clean inputs with adversarial inputs
+            
 
             # zero the parameter gradients
             optimizer.zero_grad()
@@ -89,9 +122,9 @@ def train_model(net, train_loader, pth_filename, num_epochs):
 
             # print statistics
             running_loss += loss.item()
-            if i % 500 == 499:    # print every 2000 mini-batches
+            if i % 500 == 499:    # print every 2000 mini-batches 
                 print('[%d, %5d] loss: %.3f' %
-                      (epoch + 1, i + 1, running_loss / 2000))
+                      (epoch + 1, i + 1, running_loss / 500))
                 running_loss = 0.0
 
     net.save(pth_filename)
@@ -148,6 +181,20 @@ def main():
                              "Warning: previous model file will be erased!).")
     parser.add_argument('-e', '--num-epochs', type=int, default=10,
                         help="Set the number of epochs during training")
+    
+    # New Arguments for Adversarial Training
+    parser.add_argument('--adv-train', action="store_true",
+                        help="Enable adversarial training")
+    parser.add_argument('--attack-method', type=str, default='pgd', choices=['fgsm', 'pgd'],
+                        help="Attack method for adversarial training (default: pgd)")
+    parser.add_argument('--epsilon', type=float, default=0.03, 
+                        help="Epsilon for adversarial attack magnitude")
+    parser.add_argument('--alpha', type=float, default=0.008,
+                        help="Step size alpha for PGD")
+    parser.add_argument('--num-iter', type=int, default=7,
+                        help="Number of iterations for PGD")
+
+
     args = parser.parse_args()
 
     #### Create model and move it to whatever device is available (gpu/cpu)
@@ -162,7 +209,17 @@ def main():
         train_transform = transforms.Compose([transforms.ToTensor()]) 
         cifar = torchvision.datasets.CIFAR10('./data/', download=True, transform=train_transform)
         train_loader = get_train_loader(cifar, valid_size, batch_size=batch_size)
-        train_model(net, train_loader, args.model_file, args.num_epochs)
+        
+        # Define attack params
+        attack_params = {
+            'method': args.attack_method,
+            'epsilon': args.epsilon,
+            'alpha': args.alpha,
+            'num_iter': args.num_iter
+        }
+
+        train_model(net, train_loader, args.model_file, args.num_epochs, 
+                    adversarial=args.adv_train, attack_params=attack_params)
         print("Model save to '{}'.".format(args.model_file))
 
     #### Model testing
@@ -179,6 +236,8 @@ def main():
     acc = test_natural(net, valid_loader)
     print("Model natural accuracy (valid): {}".format(acc))
 
+    
+
     if args.model_file != Net.model_file:
         print("Warning: '{0}' is not the default model file, "\
               "it will not be the one used for testing your project. "\
@@ -187,4 +246,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

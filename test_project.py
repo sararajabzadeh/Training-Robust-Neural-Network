@@ -6,6 +6,7 @@ import importlib
 import importlib.abc
 import torch, torchvision
 import torchvision.transforms as transforms
+import torch.nn as nn
 
 torch.seed()
 use_cuda = torch.cuda.is_available()
@@ -42,6 +43,39 @@ def test_natural(net, test_loader, num_samples):
 
     return 100 * correct / total
 
+def test_adversarial(net, test_loader, attack_module, epsilon, num_iter, num_samples=1):
+    """
+    Evaluates the model on PGD adversarial examples.
+    """
+    print(f"Running PGD Attack (eps={epsilon}, iter={num_iter})...")
+    correct = 0
+    total = 0
+    criterion = nn.NLLLoss()
+    
+    # Ensure net is in eval mode for testing (disables dropout/batchnorm updates)
+    net.eval()
+
+    for i, data in enumerate(test_loader, 0):
+        images, labels = data[0].to(device), data[1].to(device)
+        
+        # Generate adversarial examples using the attack module from the project
+        # We assume project_module.attacks has pgd_attack
+        adv_images = attack_module.pgd_attack(
+            net, images, labels, 
+            epsilon=epsilon, 
+            alpha=0.01,         # Standard step size
+            num_iter=num_iter, 
+            criterion=criterion
+        )
+
+        for _ in range(num_samples):
+            outputs = net(adv_images)
+            _, predicted = torch.max(outputs.data, 1)
+            total += labels.size(0)
+            correct += (predicted == labels).sum().item()
+
+    return 100 * correct / total
+
 def get_validation_loader(dataset, valid_size=1024, batch_size=32):
     '''Split dataset into [train:valid] and return a DataLoader for the validation part.'''
 
@@ -59,6 +93,12 @@ def main():
                         help="Set batch size.")
     parser.add_argument("-s", "--num-samples", type=int, default=1,
                         help="Num samples for testing (required to test randomized networks).")
+    
+    # New arguments for adversarial evaluation
+    parser.add_argument("--epsilon", type=float, default=0.1,
+                        help="Epsilon for attack evaluation.")
+    parser.add_argument("--num-iter", type=int, default=7,
+                        help="Number of iterations for evaluation.")
 
     args = parser.parse_args()
     project_module = load_project(args.project_dir)
@@ -71,8 +111,25 @@ def main():
     cifar = torchvision.datasets.CIFAR10('./data/', download=True, transform=transform)
     valid_loader = get_validation_loader(cifar, batch_size=args.batch_size)
 
+    # 1. Test Natural Accuracy
     acc_nat = test_natural(net, valid_loader, num_samples = args.num_samples)
-    print("Model nat accuracy (test): {}".format(acc_nat))
+    print("Model nat accuracy (test): {:.2f}%".format(acc_nat))
+
+    # 2. Test Adversarial Accuracy
+    # We try to access the 'attacks' module which should be imported inside model.py
+    if hasattr(project_module, 'attacks'):
+        acc_adv = test_adversarial(
+            net, 
+            valid_loader, 
+            project_module.attacks, 
+            epsilon=args.epsilon, 
+            num_iter=args.num_iter,
+            num_samples=args.num_samples
+        )
+        print("Model robust accuracy (PGD): {:.2f}%".format(acc_adv))
+    else:
+        print("Warning: Could not find 'attacks' module in project. " 
+              "Ensure 'import attacks' is present in model.py to run adversarial tests.")
 
 if __name__ == "__main__":
     main()
