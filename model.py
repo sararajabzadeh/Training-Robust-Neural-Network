@@ -1,248 +1,347 @@
-#!/usr/bin/env python3 
+#!/usr/bin/env python3
 import os
 import argparse
 import torch
 import torchvision
-import numpy as np
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
 import torch.utils.data
 import torchvision.transforms as transforms
 
-# Import the attacks from the new file
-import attacks
+import attacks  # our attack file
 
 use_cuda = torch.cuda.is_available()
 device = torch.device("cuda" if use_cuda else "cpu")
 
-valid_size = 1024 
-batch_size = 32 
+valid_size = 1024
+batch_size = 128  # bigger batch is fine on CIFAR10
 
-'''Basic neural network architecture (from pytorch doc).'''
+
 class Net(nn.Module):
-
-    model_file="models/default_model.pth"
-    '''This file will be loaded to test your model. Use --model-file to load/store a different model.'''
+    """
+    Stronger VGG-ish CNN with BatchNorm + Dropout.
+    """
+    model_file = "models/default_model.pth"
 
     def __init__(self):
         super().__init__()
-        self.conv1 = nn.Conv2d(3, 6, 5)
-        self.pool = nn.MaxPool2d(2, 2)
-        self.conv2 = nn.Conv2d(6, 16, 5)
-        self.fc1 = nn.Linear(16 * 5 * 5, 120)
-        self.fc2 = nn.Linear(120, 84)
-        self.fc3 = nn.Linear(84, 10)
-        
+
+        self.features = nn.Sequential(
+            # 32x32
+            nn.Conv2d(3, 64, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(64, 64, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),  # 16x16
+
+            nn.Conv2d(64, 128, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(128, 128, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(128),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),  # 8x8
+
+            nn.Conv2d(128, 256, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(256, 256, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(2),  # 4x4
+        )
+
+        self.classifier = nn.Sequential(
+            nn.Linear(256 * 4 * 4, 512),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.5),
+            nn.Linear(512, 10),
+        )
+
     def forward(self, x):
-        x = self.pool(F.relu(self.conv1(x)))
-        x = self.pool(F.relu(self.conv2(x)))
+        x = self.features(x)
         x = torch.flatten(x, 1)
-        x = F.relu(self.fc1(x))
-        x = F.relu(self.fc2(x))
-        x = self.fc3(x)
-        x = F.log_softmax(x, dim=1)
-        return x
+        x = self.classifier(x)
+        return F.log_softmax(x, dim=1)
 
     def save(self, model_file):
-        '''Helper function, use it to save the model weights after training.'''
         torch.save(self.state_dict(), model_file)
 
     def load(self, model_file):
-        self.load_state_dict(torch.load(model_file, map_location=torch.device(device)))
+        self.load_state_dict(torch.load(model_file, map_location=device))
 
-        
-    def load_for_testing(self, project_dir='./'):
-        '''This function will be called automatically before testing your
-           project, and will load the model weights from the file
-           specify in Net.model_file.
-           
-           You must not change the prototype of this function. You may
-           add extra code in its body if you feel it is necessary, but
-           beware that paths of files used in this function should be
-           refered relative to the root of your project directory.
-        '''        
+    def load_for_testing(self, project_dir="./"):
         self.load(os.path.join(project_dir, Net.model_file))
 
 
-def train_model(net, train_loader, pth_filename, num_epochs, adversarial=False, attack_params=None):
-    '''
-    Basic training function (from pytorch doc.)
-    Updated to support Adversarial Training.
-    '''
-    print("Starting training")
+def train_model(
+    net,
+    train_loader,
+    pth_filename,
+    num_epochs,
+    adversarial=False,
+    attack_params=None,
+    mix_clean_adv=True,
+    adv_start_epoch=10,
+):
+    """
+    Training with optional adversarial phase.
+    - Epoch < adv_start_epoch  -> PURE CLEAN TRAINING
+    - Epoch >= adv_start_epoch -> ADV TRAINING (FGSM/PGD)
+    """
+
+    print("Starting training on device:", device)
     if adversarial:
-        print(f"Adversarial Training Enabled. Method: {attack_params['method']}, Epsilon: {attack_params['epsilon']}")
+        print(
+            f"[Adversarial training] method={attack_params['method']}, "
+            f"eps={attack_params['epsilon']}, alpha={attack_params['alpha']}, "
+            f"iters={attack_params['num_iter']}, start_epoch={adv_start_epoch}"
+        )
 
     criterion = nn.NLLLoss()
-    optimizer = optim.SGD(net.parameters(), lr=0.001, momentum=0.9)
+    optimizer = optim.SGD(
+        net.parameters(),
+        lr=0.1,
+        momentum=0.9,
+        weight_decay=5e-4,
+    )
+    scheduler = optim.lr_scheduler.MultiStepLR(
+        optimizer, milestones=[30, 45], gamma=0.1
+    )
 
-    for epoch in range(num_epochs):  # loop over the dataset multiple times
+    net.to(device)
 
+    for epoch in range(num_epochs):
+        net.train()
         running_loss = 0.0
+
+        use_adv = adversarial and (epoch + 1) >= adv_start_epoch
+
         for i, data in enumerate(train_loader, 0):
-            # get the inputs; data is a list of [inputs, labels]
             inputs, labels = data[0].to(device), data[1].to(device)
 
-            # Adversarial Training Logic
-            if adversarial:
-                # We want to maximize loss, so we use the current network state
-                # to generate the attack, then train on that attack.
-                net.eval() # Switch to eval for generating attack to avoid BatchNorm statistics updates
-                
-                if attack_params['method'] == 'pgd':
+            if use_adv:
+                # generate adversarial examples
+                net.eval()
+                if attack_params["method"] == "pgd":
                     adv_inputs = attacks.pgd_attack(
-                        net, inputs, labels, 
-                        epsilon=attack_params['epsilon'], 
-                        alpha=attack_params['alpha'], 
-                        num_iter=attack_params['num_iter'],
-                        criterion=criterion
+                        net,
+                        inputs,
+                        labels,
+                        epsilon=attack_params["epsilon"],
+                        alpha=attack_params["alpha"],
+                        num_iter=attack_params["num_iter"],
+                        criterion=criterion,
                     )
-                elif attack_params['method'] == 'fgsm':
+                elif attack_params["method"] == "fgsm":
                     adv_inputs = attacks.fgsm_attack(
-                        net, inputs, labels, 
-                        epsilon=attack_params['epsilon'], 
-                        criterion=criterion
+                        net,
+                        inputs,
+                        labels,
+                        epsilon=attack_params["epsilon"],
+                        criterion=criterion,
                     )
                 else:
-                    raise ValueError("Unknown attack method")
-                
-                net.train() # Switch back to train mode
-                inputs = adv_inputs # Replace clean inputs with adversarial inputs
-            
+                    raise ValueError(
+                        "Unknown attack method: {}".format(attack_params["method"])
+                    )
 
-            # zero the parameter gradients
+                net.train()
+
+                if mix_clean_adv:
+                    # concat clean + adv
+                    inputs_train = torch.cat([inputs, adv_inputs], dim=0)
+                    labels_train = torch.cat([labels, labels], dim=0)
+                else:
+                    inputs_train = adv_inputs
+                    labels_train = labels
+            else:
+                # warm-up: only clean images
+                inputs_train = inputs
+                labels_train = labels
+
             optimizer.zero_grad()
-
-            # forward + backward + optimize
-            outputs = net(inputs)
-            loss = criterion(outputs, labels)
+            outputs = net(inputs_train)
+            loss = criterion(outputs, labels_train)
             loss.backward()
             optimizer.step()
 
-            # print statistics
             running_loss += loss.item()
-            if i % 500 == 499:    # print every 2000 mini-batches 
-                print('[%d, %5d] loss: %.3f' %
-                      (epoch + 1, i + 1, running_loss / 500))
+            if (i + 1) % 200 == 0:
+                print(
+                    f"[Epoch {epoch+1:03d}, iter {i+1:04d}] "
+                    f"loss: {running_loss / 200:.4f}, lr: {scheduler.get_last_lr()[0]:.5f}, "
+                    f"adv: {use_adv}"
+                )
                 running_loss = 0.0
 
+        scheduler.step()
+
+    os.makedirs(os.path.dirname(pth_filename), exist_ok=True)
     net.save(pth_filename)
-    print('Model saved in {}'.format(pth_filename))
+    print("Model saved in {}".format(pth_filename))
+
 
 def test_natural(net, test_loader):
-    '''Basic testing function.'''
-
     correct = 0
     total = 0
-    # since we're not training, we don't need to calculate the gradients for our outputs
+    net.eval()
     with torch.no_grad():
-        for i,data in enumerate(test_loader, 0):
+        for i, data in enumerate(test_loader, 0):
             images, labels = data[0].to(device), data[1].to(device)
-            # calculate outputs by running images through the network
             outputs = net(images)
-            # the class with the highest energy is what we choose as prediction
             _, predicted = torch.max(outputs.data, 1)
             total += labels.size(0)
             correct += (predicted == labels).sum().item()
+    return 100.0 * correct / total
 
-    return 100 * correct / total
 
-def get_train_loader(dataset, valid_size=1024, batch_size=32):
-    '''Split dataset into [train:valid] and return a DataLoader for the training part.'''
-
+def get_train_loader(dataset, valid_size=1024, batch_size=128):
     indices = list(range(len(dataset)))
     train_sampler = torch.utils.data.SubsetRandomSampler(indices[valid_size:])
-    train = torch.utils.data.DataLoader(dataset, sampler=train_sampler, batch_size=batch_size)
-
+    train = torch.utils.data.DataLoader(
+        dataset, sampler=train_sampler, batch_size=batch_size, shuffle=False
+    )
     return train
 
-def get_validation_loader(dataset, valid_size=1024, batch_size=32):
-    '''Split dataset into [train:valid] and return a DataLoader for the validation part.'''
 
+def get_validation_loader(dataset, valid_size=1024, batch_size=128):
     indices = list(range(len(dataset)))
     valid_sampler = torch.utils.data.SubsetRandomSampler(indices[:valid_size])
-    valid = torch.utils.data.DataLoader(dataset, sampler=valid_sampler, batch_size=batch_size)
-
+    valid = torch.utils.data.DataLoader(
+        dataset, sampler=valid_sampler, batch_size=batch_size, shuffle=False
+    )
     return valid
 
+
 def main():
-
-    #### Parse command line arguments 
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-file", default=Net.model_file,
-                        help="Name of the file used to load or to sore the model weights."\
-                        "If the file exists, the weights will be load from it."\
-                        "If the file doesn't exists, or if --force-train is set, training will be performed, "\
-                        "and the model weights will be stored in this file."\
-                        "Warning: "+Net.model_file+" will be used for testing (see load_for_testing()).")
-    parser.add_argument('-f', '--force-train', action="store_true",
-                        help="Force training even if model file already exists"\
-                             "Warning: previous model file will be erased!).")
-    parser.add_argument('-e', '--num-epochs', type=int, default=10,
-                        help="Set the number of epochs during training")
-    
-    # New Arguments for Adversarial Training
-    parser.add_argument('--adv-train', action="store_true",
-                        help="Enable adversarial training")
-    parser.add_argument('--attack-method', type=str, default='pgd', choices=['fgsm', 'pgd'],
-                        help="Attack method for adversarial training (default: pgd)")
-    parser.add_argument('--epsilon', type=float, default=0.03, 
-                        help="Epsilon for adversarial attack magnitude")
-    parser.add_argument('--alpha', type=float, default=0.008,
-                        help="Step size alpha for PGD")
-    parser.add_argument('--num-iter', type=int, default=7,
-                        help="Number of iterations for PGD")
+    parser.add_argument(
+        "--model-file",
+        default=Net.model_file,
+        help="File to load/store model weights.",
+    )
+    parser.add_argument(
+        "-f",
+        "--force-train",
+        action="store_true",
+        help="Force training even if model file already exists.",
+    )
+    parser.add_argument(
+        "-e",
+        "--num-epochs",
+        type=int,
+        default=50,
+        help="Number of training epochs.",
+    )
 
+    # adversarial training options
+    parser.add_argument(
+        "--adv-train",
+        action="store_true",
+        help="Enable adversarial training.",
+    )
+    parser.add_argument(
+        "--attack-method",
+        type=str,
+        default="pgd",
+        choices=["fgsm", "pgd"],
+        help="Attack method for adversarial training.",
+    )
+    parser.add_argument(
+        "--epsilon",
+        type=float,
+        default=0.03,
+        help="Epsilon (L_inf radius) for adversarial training.",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.007,  # ~2/255
+        help="Step size alpha for PGD.",
+    )
+    parser.add_argument(
+        "--num-iter",
+        type=int,
+        default=7,
+        help="Number of PGD iterations.",
+    )
+    parser.add_argument(
+        "--adv-start-epoch",
+        type=int,
+        default=10,
+        help="Epoch at which to start adversarial training.",
+    )
 
     args = parser.parse_args()
 
-    #### Create model and move it to whatever device is available (gpu/cpu)
-    net = Net()
-    net.to(device)
+    net = Net().to(device)
 
-    #### Model training (if necessary)
+    # ---------- Training ----------
     if not os.path.exists(args.model_file) or args.force_train:
-        print("Training model")
-        print(args.model_file)
+        print("Training model, saving to '{}'".format(args.model_file))
 
-        train_transform = transforms.Compose([transforms.ToTensor()]) 
-        cifar = torchvision.datasets.CIFAR10('./data/', download=True, transform=train_transform)
-        train_loader = get_train_loader(cifar, valid_size, batch_size=batch_size)
-        
-        # Define attack params
+        train_transform = transforms.Compose(
+            [
+                transforms.RandomCrop(32, padding=4),
+                transforms.RandomHorizontalFlip(),
+                transforms.ToTensor(),
+            ]
+        )
+        cifar_train = torchvision.datasets.CIFAR10(
+            "./data/", download=True, train=True, transform=train_transform
+        )
+        train_loader = get_train_loader(
+            cifar_train, valid_size=valid_size, batch_size=batch_size
+        )
+
         attack_params = {
-            'method': args.attack_method,
-            'epsilon': args.epsilon,
-            'alpha': args.alpha,
-            'num_iter': args.num_iter
+            "method": args.attack_method,
+            "epsilon": args.epsilon,
+            "alpha": args.alpha,
+            "num_iter": args.num_iter,
         }
 
-        train_model(net, train_loader, args.model_file, args.num_epochs, 
-                    adversarial=args.adv_train, attack_params=attack_params)
-        print("Model save to '{}'.".format(args.model_file))
+        train_model(
+            net,
+            train_loader,
+            args.model_file,
+            args.num_epochs,
+            adversarial=args.adv_train,
+            attack_params=attack_params,
+            mix_clean_adv=True,
+            adv_start_epoch=args.adv_start_epoch,
+        )
+        print("Model saved to '{}'.".format(args.model_file))
 
-    #### Model testing
-    print("Testing with model from '{}'. ".format(args.model_file))
+    # ---------- Testing (natural) ----------
+    print("Testing with model from '{}'.".format(args.model_file))
 
-    # Note: You should not change the transform applied to the
-    # validation dataset since, it will be the only transform used
-    # during final testing.
-    cifar = torchvision.datasets.CIFAR10('./data/', download=True, transform=transforms.ToTensor()) 
-    valid_loader = get_validation_loader(cifar, valid_size)
+    test_transform = transforms.Compose([transforms.ToTensor()])
+    cifar_valid = torchvision.datasets.CIFAR10(
+        "./data/", download=True, train=True, transform=test_transform
+    )
+    valid_loader = get_validation_loader(
+        cifar_valid, valid_size=valid_size, batch_size=batch_size
+    )
 
     net.load(args.model_file)
+    net.to(device)
 
     acc = test_natural(net, valid_loader)
-    print("Model natural accuracy (valid): {}".format(acc))
-
-    
+    print("Model natural accuracy (valid): {:.2f}%".format(acc))
 
     if args.model_file != Net.model_file:
-        print("Warning: '{0}' is not the default model file, "\
-              "it will not be the one used for testing your project. "\
-              "If this is your best model, "\
-              "you should rename/link '{0}' to '{1}'.".format(args.model_file, Net.model_file))
+        print(
+            "Warning: '{0}' is not the default model file, "
+            "it will not be the one used for testing your project. "
+            "If this is your best model, "
+            "rename/link '{0}' to '{1}'.".format(args.model_file, Net.model_file)
+        )
+
 
 if __name__ == "__main__":
     main()
