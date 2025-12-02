@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import torch.optim as optim
 import torch.utils.data
 import torchvision.transforms as transforms
+from torch.nn.utils import spectral_norm
 
 # Import the attacks from the new file
 import attacks
@@ -27,12 +28,15 @@ class Net(nn.Module):
 
     def __init__(self):
         super().__init__()
-        self.conv1 = nn.Conv2d(3, 6, 5)
+        # --- Lipschitz-regularized architecture using spectral normalization ---
+        # Each layer is wrapped with spectral_norm, which constrains the operator norm
+        # of the weight matrix and thus the Lipschitz constant of the network.
+        self.conv1 = spectral_norm(nn.Conv2d(3, 6, 5))
         self.pool = nn.MaxPool2d(2, 2)
-        self.conv2 = nn.Conv2d(6, 16, 5)
-        self.fc1 = nn.Linear(16 * 5 * 5, 120)
-        self.fc2 = nn.Linear(120, 84)
-        self.fc3 = nn.Linear(84, 10)
+        self.conv2 = spectral_norm(nn.Conv2d(6, 16, 5))
+        self.fc1 = spectral_norm(nn.Linear(16 * 5 * 5, 120))
+        self.fc2 = spectral_norm(nn.Linear(120, 84))
+        self.fc3 = spectral_norm(nn.Linear(84, 10))
         
     def forward(self, x):
         x = self.pool(F.relu(self.conv1(x)))
